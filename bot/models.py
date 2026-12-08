@@ -2,6 +2,10 @@ from dataclasses import dataclass
 from datetime import date, time
 
 
+BOTH_SUBGROUPS = 0
+SUBGROUP_CHOICES = (1, 2, BOTH_SUBGROUPS)
+
+
 @dataclass(frozen=True, slots=True)
 class Lesson:
     starts_at: time
@@ -33,6 +37,8 @@ class DaySchedule:
     lessons: tuple[Lesson, ...]
 
     def for_subgroup(self, subgroup: int) -> "DaySchedule":
+        if subgroup == BOTH_SUBGROUPS:
+            return self
         return DaySchedule(
             self.day,
             tuple(x for x in self.lessons if x.subgroup in (None, subgroup)),

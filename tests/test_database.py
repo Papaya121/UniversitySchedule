@@ -8,8 +8,8 @@ from zoneinfo import ZoneInfo
 from datetime import time
 
 from bot.backup import BackupManager
-from bot.database import Database
-from bot.models import DaySchedule, Lesson
+from bot.database import USERS_SCHEMA, Database
+from bot.models import BOTH_SUBGROUPS, SUBGROUP_CHOICES, DaySchedule, Lesson
 
 
 class DatabaseTest(unittest.IsolatedAsyncioTestCase):
@@ -39,6 +39,27 @@ class DatabaseTest(unittest.IsolatedAsyncioTestCase):
         await self.db.initialize()
         self.assertEqual((await self.db.get_user(42))["highlight_current"], 0)
         self.assertTrue(await self.db.toggle_highlight_current(42))
+
+    async def test_migrates_existing_subgroup_constraint_without_resetting_profile(self) -> None:
+        path = Path(self.temp_dir.name) / "old.sqlite3"
+        with sqlite3.connect(path) as old:
+            old.execute(USERS_SCHEMA.replace(str(SUBGROUP_CHOICES), "(1, 2)"))
+            old.execute("""
+                INSERT INTO users (chat_id, group_name, subgroup, highlight_current,
+                                   menu_version, created_at, updated_at)
+                VALUES (42, 'ПИ-101', 2, 0, 7, '2026-09-04', '2026-09-04')
+            """)
+        old.close()
+        db = Database(path)
+        try:
+            await db.initialize()
+            user = await db.get_user(42)
+            self.assertEqual((user["subgroup"], user["highlight_current"], user["menu_version"]), (2, 0, 7))
+            await db.upsert_user(42, "ПИ-101", BOTH_SUBGROUPS, None, None)
+            await db.initialize()
+            self.assertEqual((await db.get_user(42))["subgroup"], BOTH_SUBGROUPS)
+        finally:
+            await db.close()
 
     async def test_all_users_includes_inactive_profiles(self) -> None:
         await self.db.upsert_user(42, "ИС2-261-ОБ", 1, "Иван", "ivan")
@@ -196,6 +217,7 @@ class LegacyDatabaseMigrationTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(user["menu_version"], 0)
             self.assertEqual(user["lesson_start_notifications"], 0)
             self.assertEqual(user["daily_schedule_notifications"], 1)
+            self.assertEqual(user["day_off_notifications"], 1)
             self.assertEqual(user["show_shared_groups"], 1)
             self.assertEqual(user["highlight_current"], 1)
             self.assertEqual(

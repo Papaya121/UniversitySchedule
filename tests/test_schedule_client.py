@@ -1,7 +1,11 @@
 import unittest
 from datetime import date
+from unittest.mock import AsyncMock, patch
 
-from bot.schedule_client import parse_schedule_html
+import httpx
+
+from bot.models import BOTH_SUBGROUPS
+from bot.schedule_client import ScheduleClient, parse_schedule_html
 from bot.formatters import format_schedule
 
 
@@ -52,9 +56,16 @@ class ParseScheduleTest(unittest.TestCase):
         schedule = parse_schedule_html(HTML)[date(2026, 9, 4)]
         first = schedule.for_subgroup(1)
         second = schedule.for_subgroup(2)
+        both = schedule.for_subgroup(BOTH_SUBGROUPS)
 
         self.assertEqual([x.subgroup for x in first.lessons], [1, None])
         self.assertEqual([x.subgroup for x in second.lessons], [None, 2])
+        self.assertEqual([x.subgroup for x in both.lessons], [1, None, 2])
+        text = format_schedule(both, show_subgroups=True)
+        self.assertIn("<b>1 п.г.</b> лаб. Архитектура", text)
+        self.assertIn("<b>2 п.г.</b> лаб. Программирование", text)
+        self.assertNotIn("п.г.</b> Лек. История России", text)
+        self.assertEqual(text.count("История России"), 1)
 
     def test_parses_empty_day(self) -> None:
         schedules = parse_schedule_html(HTML)
@@ -71,6 +82,23 @@ class ParseScheduleTest(unittest.TestCase):
         hidden = format_schedule(schedule.for_subgroup(1), show_shared_groups=False)
         self.assertNotIn("👥", hidden)
         self.assertNotIn("ИС2-262-ОБ", hidden)
+
+
+class TeacherScheduleClientTest(unittest.IsolatedAsyncioTestCase):
+    async def test_uses_teacher_parameter_and_preserves_exact_name(self) -> None:
+        day = date(2026, 9, 4)
+        name = "Мальцев В.В."
+        client = ScheduleClient("https://example.com/schedule")
+        response = httpx.Response(200, text=HTML, request=httpx.Request("GET", client.base_url))
+        try:
+            with patch.object(client._client, "get", AsyncMock(return_value=response)) as request:
+                schedule = await client.fetch_teacher(name, day, days=1)
+            request.assert_awaited_once_with(
+                client.base_url, params={"teacher": name, "date": "2026-09-04"},
+            )
+            self.assertEqual(schedule[day].lessons[0].teacher, name)
+        finally:
+            await client.close()
 
 
 if __name__ == "__main__":

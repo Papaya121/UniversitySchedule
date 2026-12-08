@@ -103,13 +103,23 @@ class ScheduleClient:
         await self._client.aclose()
 
     async def fetch(self, group: str, start: date, days: int = 14) -> dict[date, DaySchedule]:
+        return await self._fetch_schedule(start, days, group=group)
+
+    async def fetch_teacher(
+        self, teacher: str, start: date, days: int = 14,
+    ) -> dict[date, DaySchedule]:
+        return await self._fetch_schedule(start, days, teacher=teacher)
+
+    async def _fetch_schedule(
+        self, start: date, days: int, **filters: str,
+    ) -> dict[date, DaySchedule]:
         schedules: dict[date, DaySchedule] = {}
         end = start + timedelta(days=days)
         query_day = start
         # Обычно сайт сразу возвращает 14 дней. Цикл также переживёт изменение
         # размера выдаваемого сайтом окна, не создавая лишних запросов.
         for _ in range(4):
-            response = await self._request_with_retry(group, query_day)
+            response = await self._request_with_retry(query_day, **filters)
             page = parse_schedule_html(response.text)
             schedules.update(page)
             if page and max(page) >= end - timedelta(days=1):
@@ -134,19 +144,19 @@ class ScheduleClient:
             if probe_day in checked:
                 continue
             checked.add(probe_day)
-            response = await self._request_with_retry(group, probe_day)
+            response = await self._request_with_retry(probe_day, group=group)
             schedules = parse_schedule_html(response.text)
             if any(schedule.lessons for schedule in schedules.values()):
                 return True
         return False
 
-    async def _request_with_retry(self, group: str, day: date) -> httpx.Response:
+    async def _request_with_retry(self, day: date, **filters: str) -> httpx.Response:
         last_error: Exception | None = None
         for attempt in range(3):
             try:
                 response = await self._client.get(
                     self.base_url,
-                    params={"group": group, "date": day.isoformat()},
+                    params={**filters, "date": day.isoformat()},
                 )
                 response.raise_for_status()
                 return response
