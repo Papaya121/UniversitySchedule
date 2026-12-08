@@ -32,7 +32,7 @@ jobs:
       - name: Verify notification safety fixes are included
         run: |
           test -f deploy/sync_token.py
-          grep -Fq 'await service.check_changes(notify=False)' bot/main.py
+          grep -Fq 'await service.check_changes(notify=not initial_schedule_sync)' bot/main.py
           grep -Fq 'bot-instance.lock' bot/main.py
           grep -Fq 'show_shared_groups' bot/database.py
 
