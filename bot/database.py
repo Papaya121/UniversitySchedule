@@ -6,10 +6,42 @@ from datetime import date, datetime, time
 from pathlib import Path
 from uuid import uuid4
 
-from bot.models import DaySchedule, Lesson
+from bot.models import SUBGROUP_CHOICES, DaySchedule, Lesson
 
 
 EMPTY_SCHEDULE_FINGERPRINT = hashlib.sha256(b"[]").hexdigest()
+USERS_SCHEMA = f"""
+    CREATE TABLE IF NOT EXISTS users (
+        chat_id INTEGER PRIMARY KEY,
+        group_name TEXT NOT NULL,
+        subgroup INTEGER NOT NULL CHECK(subgroup IN {SUBGROUP_CHOICES}),
+        first_name TEXT,
+        username TEXT,
+        active INTEGER NOT NULL DEFAULT 1,
+        next_lesson_notifications INTEGER NOT NULL DEFAULT 1,
+        lesson_start_notifications INTEGER NOT NULL DEFAULT 0,
+        daily_schedule_notifications INTEGER NOT NULL DEFAULT 1,
+        day_off_notifications INTEGER NOT NULL DEFAULT 1,
+        show_shared_groups INTEGER NOT NULL DEFAULT 1,
+        highlight_current INTEGER NOT NULL DEFAULT 1,
+        menu_version INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )
+"""
+FRIEND_NAME_MATCH = """
+    SELECT 1 FROM friends
+    WHERE owner_id = :owner_id AND id <> :friend_id
+    AND friend_name_key(name) = friend_name_key(:name)
+"""
+
+
+class DuplicateFriendNameError(ValueError):
+    pass
+
+
+def _friend_name_key(name: str) -> str:
+    return " ".join(name.split()).casefold()
 
 
 class Database:
@@ -18,28 +50,22 @@ class Database:
         path.parent.mkdir(parents=True, exist_ok=True)
         self._connection = sqlite3.connect(path, check_same_thread=False)
         self._connection.row_factory = sqlite3.Row
+        self._connection.create_function("friend_name_key", 1, _friend_name_key, deterministic=True)
         self._lock = asyncio.Lock()
 
     async def initialize(self, default_group: str = "ИС2-261-ОБ") -> None:
         async with self._lock:
-            self._connection.executescript("""
+            self._connection.executescript(f"""
                 PRAGMA journal_mode=WAL;
-                CREATE TABLE IF NOT EXISTS users (
-                    chat_id INTEGER PRIMARY KEY,
+                {USERS_SCHEMA};
+                CREATE TABLE IF NOT EXISTS friends (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    owner_id INTEGER NOT NULL,
+                    name TEXT NOT NULL,
                     group_name TEXT NOT NULL,
-                    subgroup INTEGER NOT NULL CHECK(subgroup IN (1, 2)),
-                    first_name TEXT,
-                    username TEXT,
-                    active INTEGER NOT NULL DEFAULT 1,
-                    next_lesson_notifications INTEGER NOT NULL DEFAULT 1,
-                    lesson_start_notifications INTEGER NOT NULL DEFAULT 0,
-                    daily_schedule_notifications INTEGER NOT NULL DEFAULT 1,
-                    show_shared_groups INTEGER NOT NULL DEFAULT 1,
-                    highlight_current INTEGER NOT NULL DEFAULT 1,
-                    menu_version INTEGER NOT NULL DEFAULT 0,
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
+                    subgroup INTEGER NOT NULL CHECK(subgroup IN {SUBGROUP_CHOICES})
                 );
+                CREATE INDEX IF NOT EXISTS friends_owner_idx ON friends(owner_id, id);
                 CREATE TABLE IF NOT EXISTS schedule_snapshots (
                     group_name TEXT NOT NULL,
                     day TEXT NOT NULL,
@@ -54,6 +80,20 @@ class Database:
                     payload TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
                     PRIMARY KEY(group_name, day)
+                );
+                CREATE TABLE IF NOT EXISTS teacher_search_clicks (
+                    teacher_id TEXT PRIMARY KEY,
+                    clicks INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS personal_teacher_clicks (
+                    chat_id INTEGER NOT NULL,
+                    teacher_id TEXT NOT NULL,
+                    clicks INTEGER NOT NULL,
+                    PRIMARY KEY (chat_id, teacher_id)
+                );
+                CREATE TABLE IF NOT EXISTS group_search_clicks (
+                    group_name TEXT PRIMARY KEY,
+                    clicks INTEGER NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS today_messages (
                     chat_id INTEGER NOT NULL,
@@ -122,6 +162,11 @@ class Database:
             if "daily_schedule_notifications" not in columns:
                 self._connection.execute(
                     "ALTER TABLE users ADD COLUMN daily_schedule_notifications "
+                    "INTEGER NOT NULL DEFAULT 1"
+                )
+            if "day_off_notifications" not in columns:
+                self._connection.execute(
+                    "ALTER TABLE users ADD COLUMN day_off_notifications "
                     "INTEGER NOT NULL DEFAULT 1"
                 )
             if "show_shared_groups" not in columns:
@@ -214,11 +259,33 @@ class Database:
                 INSERT OR IGNORE INTO known_groups(group_name, first_seen_at, last_used_at)
                 SELECT DISTINCT group_name, ?, ? FROM users WHERE group_name <> ''
             """, (now, now))
-            self._connection.execute("""
-                CREATE INDEX IF NOT EXISTS users_active_group_subgroup_idx
-                ON users(active, group_name, subgroup)
-            """)
-            self._connection.commit()
+            with self._connection:
+                self._migrate_subgroup_constraint()
+                self._connection.execute("""
+                    CREATE INDEX IF NOT EXISTS users_active_group_subgroup_idx
+                    ON users(active, group_name, subgroup)
+                """)
+
+    def _migrate_subgroup_constraint(self) -> None:
+        schema = self._connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'users'"
+        ).fetchone()["sql"]
+        if "check(subgroupin(1,2))" not in "".join(schema.lower().split()):
+            return
+        # SQLite requires a table rebuild to change a CHECK constraint.
+        columns = """
+            chat_id, group_name, subgroup, first_name, username, active,
+            next_lesson_notifications, lesson_start_notifications,
+            daily_schedule_notifications, day_off_notifications,
+            show_shared_groups, highlight_current, menu_version, created_at, updated_at
+        """
+        self._connection.execute("ALTER TABLE users RENAME TO users_before_subgroup_choice")
+        self._connection.execute(USERS_SCHEMA)
+        self._connection.execute(f"""
+            INSERT INTO users ({columns})
+            SELECT {columns} FROM users_before_subgroup_choice
+        """)
+        self._connection.execute("DROP TABLE users_before_subgroup_choice")
 
     async def upsert_user(self, chat_id: int, group_name: str, subgroup: int, first_name: str | None, username: str | None) -> None:
         now = datetime.now().isoformat(timespec="seconds")
@@ -237,6 +304,96 @@ class Database:
             return self._connection.execute(
                 "SELECT * FROM users WHERE chat_id = ?", (chat_id,)
             ).fetchone()
+
+    async def get_user_settings(self, chat_id: int) -> sqlite3.Row | None:
+        async with self._lock:
+            return self._connection.execute("""
+                SELECT users.*, profile_stats.user_count, profile_stats.user_number
+                FROM users
+                JOIN (
+                    SELECT chat_id, COUNT(*) OVER () AS user_count,
+                           ROW_NUMBER() OVER (ORDER BY created_at, chat_id) AS user_number
+                    FROM users
+                ) AS profile_stats USING (chat_id)
+                WHERE users.chat_id = ?
+            """, (chat_id,)).fetchone()
+
+    async def list_friends(self, owner_id: int) -> list[sqlite3.Row]:
+        async with self._lock:
+            return self._connection.execute(
+                "SELECT * FROM friends WHERE owner_id = ? ORDER BY id", (owner_id,)
+            ).fetchall()
+
+    async def get_friend(self, owner_id: int, friend_id: int) -> sqlite3.Row | None:
+        async with self._lock:
+            return self._connection.execute(
+                "SELECT * FROM friends WHERE owner_id = ? AND id = ?", (owner_id, friend_id)
+            ).fetchone()
+
+    def _friend_name_taken(self, params: dict) -> bool:
+        return self._connection.execute(FRIEND_NAME_MATCH, params).fetchone() is not None
+
+    async def friend_name_taken(self, owner_id: int, name: str) -> bool:
+        async with self._lock:
+            return self._friend_name_taken({"owner_id": owner_id, "friend_id": 0, "name": name})
+
+    async def add_friend(
+        self, owner_id: int, name: str, group_name: str, subgroup: int,
+    ) -> int | None:
+        params = {
+            "owner_id": owner_id, "friend_id": 0, "name": name,
+            "group_name": group_name, "subgroup": subgroup,
+        }
+        async with self._lock:
+            with self._connection:
+                cursor = self._connection.execute(f"""
+                    INSERT INTO friends(owner_id, name, group_name, subgroup)
+                    SELECT :owner_id, :name, :group_name, :subgroup
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM users
+                        WHERE chat_id = :owner_id AND group_name = :group_name AND subgroup = :subgroup
+                    )
+                    AND NOT EXISTS ({FRIEND_NAME_MATCH})
+                """, params)
+                if cursor.rowcount == 0 and self._friend_name_taken(params):
+                    raise DuplicateFriendNameError(name)
+                return cursor.lastrowid if cursor.rowcount else None
+
+    async def rename_friend(self, owner_id: int, friend_id: int, name: str) -> None:
+        params = {"owner_id": owner_id, "friend_id": friend_id, "name": name}
+        async with self._lock:
+            with self._connection:
+                cursor = self._connection.execute(f"""
+                    UPDATE friends SET name = :name WHERE owner_id = :owner_id AND id = :friend_id
+                    AND NOT EXISTS ({FRIEND_NAME_MATCH})
+                """, params)
+                if cursor.rowcount == 0 and self._friend_name_taken(params):
+                    raise DuplicateFriendNameError(name)
+
+    async def change_friend_group(
+        self, owner_id: int, friend_id: int, group_name: str, subgroup: int,
+    ) -> bool:
+        async with self._lock:
+            with self._connection:
+                cursor = self._connection.execute("""
+                    UPDATE friends SET group_name = :group_name, subgroup = :subgroup
+                    WHERE owner_id = :owner_id AND id = :friend_id
+                    AND NOT EXISTS (
+                        SELECT 1 FROM users
+                        WHERE chat_id = :owner_id AND group_name = :group_name AND subgroup = :subgroup
+                    )
+                """, {
+                    "owner_id": owner_id, "friend_id": friend_id,
+                    "group_name": group_name, "subgroup": subgroup,
+                })
+                return cursor.rowcount == 1
+
+    async def delete_friend(self, owner_id: int, friend_id: int) -> None:
+        async with self._lock:
+            with self._connection:
+                self._connection.execute(
+                    "DELETE FROM friends WHERE owner_id = ? AND id = ?", (owner_id, friend_id)
+                )
 
     async def claim_menu_refresh(self, chat_id: int, version: int) -> bool:
         """Claim a one-time keyboard refresh for an existing profile."""
@@ -391,6 +548,22 @@ class Database:
             ).fetchone()
             self._connection.commit()
             return bool(row and row["daily_schedule_notifications"])
+
+    async def toggle_day_off_notifications(self, chat_id: int) -> bool:
+        async with self._lock:
+            self._connection.execute("""
+                UPDATE users
+                SET day_off_notifications = CASE day_off_notifications
+                    WHEN 1 THEN 0 ELSE 1 END,
+                    updated_at = ?
+                WHERE chat_id = ?
+            """, (datetime.now().isoformat(timespec="seconds"), chat_id))
+            row = self._connection.execute(
+                "SELECT day_off_notifications FROM users WHERE chat_id = ?",
+                (chat_id,),
+            ).fetchone()
+            self._connection.commit()
+            return bool(row and row["day_off_notifications"])
 
     async def toggle_show_shared_groups(self, chat_id: int) -> bool:
         async with self._lock:
@@ -657,23 +830,98 @@ class Database:
                 SELECT day, payload FROM schedule_cache
                 WHERE group_name = ? ORDER BY day
             """, (group_name,)).fetchall()
-        result: dict[date, DaySchedule] = {}
-        for row in rows:
-            day = date.fromisoformat(row["day"])
-            lessons = tuple(
-                Lesson(
-                    starts_at=time.fromisoformat(item["starts_at"]),
-                    ends_at=time.fromisoformat(item["ends_at"]),
-                    subject=item["subject"],
-                    subgroup=item["subgroup"],
-                    room=item["room"],
-                    teacher=item["teacher"],
-                    groups=tuple(item.get("groups", ())),
-                )
-                for item in json.loads(row["payload"])
+        schedules = (self._decode_cached_day(row) for row in rows)
+        return {schedule.day: schedule for schedule in schedules}
+
+    async def has_cached_group_lessons(self, group_name: str, since: date) -> bool:
+        async with self._lock:
+            row = self._connection.execute("""
+                SELECT 1 FROM schedule_cache WHERE group_name = ? AND day >= ?
+                AND payload <> '[]' LIMIT 1
+            """, (group_name, since.isoformat())).fetchone()
+        return row is not None
+
+    async def load_cached_schedules(
+        self, start: date, end: date,
+    ) -> list[tuple[str, DaySchedule]]:
+        async with self._lock:
+            rows = self._connection.execute("""
+                SELECT group_name, day, payload FROM schedule_cache
+                WHERE day BETWEEN ? AND ?
+                ORDER BY day, group_name
+            """, (start.isoformat(), end.isoformat())).fetchall()
+        return await asyncio.to_thread(
+            lambda: [(row["group_name"], self._decode_cached_day(row)) for row in rows]
+        )
+
+    @staticmethod
+    def _decode_cached_day(row: sqlite3.Row) -> DaySchedule:
+        lessons = tuple(
+            Lesson(
+                starts_at=time.fromisoformat(item["starts_at"]),
+                ends_at=time.fromisoformat(item["ends_at"]),
+                subject=item["subject"],
+                subgroup=item["subgroup"],
+                room=item["room"],
+                teacher=item["teacher"],
+                groups=tuple(item.get("groups", ())),
             )
-            result[day] = DaySchedule(day, lessons)
-        return result
+            for item in json.loads(row["payload"])
+        )
+        return DaySchedule(date.fromisoformat(row["day"]), lessons)
+
+    async def personal_teacher_clicks(self, chat_id: int) -> dict[str, int]:
+        async with self._lock:
+            return dict(self._connection.execute(
+                "SELECT teacher_id, clicks FROM personal_teacher_clicks WHERE chat_id = ?", (chat_id,),
+            ).fetchall())
+
+    async def add_personal_teacher_click(self, chat_id: int, teacher_id: str) -> None:
+        async with self._lock:
+            with self._connection:
+                self._connection.execute("""
+                    INSERT INTO personal_teacher_clicks VALUES (?, ?, 1)
+                    ON CONFLICT(chat_id, teacher_id) DO UPDATE SET clicks = clicks + 1
+                """, (chat_id, teacher_id))
+
+    async def teacher_click_counts(self) -> dict[str, int]:
+        async with self._lock:
+            return dict(self._connection.execute(
+                "SELECT teacher_id, clicks FROM teacher_search_clicks"
+            ).fetchall())
+
+    async def add_teacher_clicks(self, counts: dict[str, int]) -> None:
+        async with self._lock:
+            with self._connection:
+                self._connection.executemany("""
+                    INSERT INTO teacher_search_clicks(teacher_id, clicks) VALUES (?, ?)
+                    ON CONFLICT(teacher_id) DO UPDATE SET clicks = clicks + excluded.clicks
+                """, counts.items())
+
+    async def group_search_names(self) -> tuple[str, ...]:
+        async with self._lock:
+            rows = self._connection.execute("""
+                WITH usage AS (
+                    SELECT group_name, COUNT(*) AS profiles FROM users GROUP BY group_name
+                ), names AS (
+                    SELECT group_name FROM known_groups
+                    UNION
+                    SELECT group_name FROM usage
+                )
+                SELECT names.group_name FROM names
+                LEFT JOIN usage USING (group_name)
+                LEFT JOIN group_search_clicks USING (group_name)
+                ORDER BY COALESCE(clicks, 0) DESC, COALESCE(profiles, 0) DESC, names.group_name
+            """).fetchall()
+        return tuple(row["group_name"] for row in rows)
+
+    async def add_group_clicks(self, counts: dict[str, int]) -> None:
+        async with self._lock:
+            with self._connection:
+                self._connection.executemany("""
+                    INSERT INTO group_search_clicks(group_name, clicks) VALUES (?, ?)
+                    ON CONFLICT(group_name) DO UPDATE SET clicks = clicks + excluded.clicks
+                """, counts.items())
 
     async def start_empty_schedule_incident(self, group_name: str) -> bool:
         now = datetime.now().isoformat(timespec="seconds")

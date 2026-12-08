@@ -1,5 +1,5 @@
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 import tempfile
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 from bot.database import Database
-from bot.models import DaySchedule, Lesson
+from bot.models import BOTH_SUBGROUPS, SUBGROUP_CHOICES, DaySchedule, Lesson
 from bot.service import ScheduleService, morning_delivery_time
 
 
@@ -76,6 +76,39 @@ class ScheduleProtectionTest(unittest.IsolatedAsyncioTestCase):
             self.bot, self.db, FakeClient(schedules), TZ, self.reporter
         )
 
+    async def test_group_existence_reuses_persisted_lessons(self) -> None:
+        group = "ИС2-261-ОБ"
+        schedule = DaySchedule(self.today, (lesson(time(8), time(9, 30)),))
+        await self.db.save_schedule_cache(group, {self.today: schedule})
+        service = self.make_service({})
+        service.client.group_exists = AsyncMock(return_value=False)
+        self.assertTrue(await service.group_exists(group))
+        service.client.group_exists.assert_not_awaited()
+        self.assertFalse(await service.group_exists("ИС2-999-ОБ"))
+        service.client.group_exists.assert_awaited_once_with("ИС2-999-ОБ", self.today)
+
+    async def test_detects_subgroups_in_first_seven_upcoming_teaching_days(self) -> None:
+        group = "ИС2-261-ОБ"
+        common = lesson(time(8), time(9, 30))
+        split = Lesson(time(8), time(9, 30), "Лабораторная", 2)
+        teaching_days = [
+            self.today + timedelta(days=offset) for offset in (0, 2, 3, 5, 7, 9, 10, 12)
+        ]
+        past = self.today - timedelta(days=1)
+        empty = self.today + timedelta(days=1)
+        schedules = {
+            teaching_days[-1]: DaySchedule(teaching_days[-1], (split,)),
+            past: DaySchedule(past, (split,)),
+            empty: DaySchedule(empty, ()),
+            **{day: DaySchedule(day, (common,)) for day in teaching_days[:-1]},
+        }
+        service = self.make_service(schedules)
+        with patch.object(service, "schedules", return_value=schedules):
+            self.assertFalse(await service.has_upcoming_subgroups(group))
+            seventh = teaching_days[6]
+            schedules[seventh] = DaySchedule(seventh, (split,))
+            self.assertTrue(await service.has_upcoming_subgroups(group))
+
     async def test_lesson_start_only_for_enabled_subgroup_once(self) -> None:
         group = "ИС2-261-ОБ"
         fixed_now = datetime(2026, 9, 30, 10, 0, tzinfo=TZ)
@@ -126,6 +159,39 @@ class ScheduleProtectionTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([chat_id for chat_id, _ in self.bot.messages], [42, 42])
         self.assertIn("Доброе утро", self.bot.messages[0][1])
         self.assertIn("Учебный день закончен", self.bot.messages[1][1])
+
+    async def test_day_off_toggle_only_skips_morning_without_lessons_for_the_subgroup(self) -> None:
+        group = "ИС2-261-ОБ"
+        fixed_now = datetime(2026, 9, 30, 21, 0, tzinfo=TZ)
+        await self.db.upsert_user(42, group, 1, "Иван", None)
+        await self.db.upsert_user(43, group, 1, "Анна", None)
+        await self.db.upsert_user(44, group, 2, "Пётр", None)
+        self.assertFalse(await self.db.toggle_day_off_notifications(43))
+        self.assertFalse(await self.db.toggle_day_off_notifications(44))
+        schedule = DaySchedule(fixed_now.date(), (
+            Lesson(time(10), time(11, 30), "Лабораторная", 2),
+        ))
+        service = self.make_service({schedule.day: schedule})
+
+        class FrozenDateTime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return fixed_now
+
+        with patch("bot.service.datetime", FrozenDateTime):
+            await service.send_morning()
+            self.assertEqual([chat_id for chat_id, _ in self.bot.messages], [42, 44])
+            self.assertIn("Пар нет", self.bot.messages[0][1])
+            self.assertIn("Лабораторная", self.bot.messages[1][1])
+
+            self.bot.messages.clear()
+            await service.send_tomorrow_after_last_lesson()
+            self.assertEqual([chat_id for chat_id, _ in self.bot.messages], [42, 43, 44])
+
+            self.bot.messages.clear()
+            self.assertTrue(await self.db.toggle_day_off_notifications(43))
+            await service.send_morning()
+            self.assertEqual([chat_id for chat_id, _ in self.bot.messages], [43])
 
     async def test_rejects_all_empty_response_and_keeps_cached_schedule(self) -> None:
         group = "ИС2-261-ОБ"
@@ -191,30 +257,35 @@ class ScheduleProtectionTest(unittest.IsolatedAsyncioTestCase):
     async def test_existing_day_change_keeps_detailed_notification(self) -> None:
         group = "ИС2-261-ОБ"
         await self.db.upsert_user(42, group, 1, "Иван", "ivan")
+        await self.db.upsert_user(43, group, BOTH_SUBGROUPS, "Анна", None)
+        parallel = Lesson(time(8), time(9, 30), "Вторая подгруппа", 2)
         old_schedule = DaySchedule(
             self.today,
-            (Lesson(time(8, 0), time(9, 30), "Старый предмет", None),),
+            (Lesson(time(8, 0), time(9, 30), "Старый предмет", None), parallel),
         )
         new_schedule = DaySchedule(
             self.today,
-            (Lesson(time(8, 0), time(9, 30), "Новый предмет", None),),
+            (Lesson(time(8, 0), time(9, 30), "Новый предмет", None), parallel),
         )
-        for subgroup in (1, 2):
+        for subgroup in SUBGROUP_CHOICES:
+            old = old_schedule.for_subgroup(subgroup)
             await self.db.save_snapshot(
                 group,
                 self.today,
                 subgroup,
-                ScheduleService.fingerprint(old_schedule),
-                1,
+                ScheduleService.fingerprint(old),
+                len(old.lessons),
             )
         service = self.make_service({self.today: new_schedule})
         await self.db.mark_fingerprint_v2_ready(group)
 
         await service.check_changes()
 
-        self.assertEqual(len(self.bot.messages), 1)
+        self.assertEqual([chat_id for chat_id, _ in self.bot.messages], [42, 43])
         self.assertIn("Расписание изменилось", self.bot.messages[0][1])
         self.assertIn("Новый предмет", self.bot.messages[0][1])
+        self.assertIn("Новый предмет", self.bot.messages[1][1])
+        self.assertIn("<b>2 п.г.</b> Вторая подгруппа", self.bot.messages[1][1])
 
     async def test_old_group_fingerprints_do_not_broadcast_on_deploy(self) -> None:
         group = "ИС2-261-ОБ"

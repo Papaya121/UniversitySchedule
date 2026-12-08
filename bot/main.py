@@ -76,10 +76,10 @@ async def main(settings: Settings | None = None) -> None:
         coalesce=True,
     )
     scheduler.add_job(
-        service.check_changes,
+        service.refresh_search_catalogs,
         "interval",
-        minutes=settings.check_interval_minutes,
-        id="schedule_changes",
+        seconds=30,
+        id="search_catalogs",
         max_instances=1,
         coalesce=True,
     )
@@ -143,6 +143,8 @@ async def main(settings: Settings | None = None) -> None:
         BotCommand(command="donate", description="Поддержать разработчика"),
         BotCommand(command="myid", description="Показать мой Telegram ID"),
         BotCommand(command="help", description="Помощь"),
+        BotCommand(command="friends", description="Друзья"),
+        BotCommand(command="search", description="Поиск"),
     ]
     try:
         await bot.set_my_commands(common_commands)
@@ -156,18 +158,35 @@ async def main(settings: Settings | None = None) -> None:
             )
         except Exception as error:
             await reporter.report(f"Настройка меню администратора {admin_id}", error)
-    scheduler.start()
     await create_backup()
-    # Refresh the baseline on startup without sending change alerts from a deploy.
-    await service.check_changes(notify=False)
-    now = datetime.now(settings.tz)
-    # Catch up after a restart; SQLite prevents a duplicate delivery.
-    if now.time() < time(min(23, settings.morning_hour + 3), 0):
-        await service.send_morning()
+    await service.refresh_search_catalogs()
+    initial_schedule_sync = True
+
+    async def sync_schedules() -> None:
+        nonlocal initial_schedule_sync
+        # Refresh the baseline without sending change alerts from a deploy.
+        await service.check_changes(notify=not initial_schedule_sync)
+        if initial_schedule_sync:
+            initial_schedule_sync = False
+            now = datetime.now(settings.tz)
+            if now.time() < time(min(23, settings.morning_hour + 3), 0):
+                await service.send_morning()
+
+    scheduler.add_job(
+        sync_schedules,
+        "interval",
+        minutes=settings.check_interval_minutes,
+        next_run_time=datetime.now(settings.tz),
+        id="schedule_changes",
+        max_instances=1,
+        coalesce=True,
+    )
+    scheduler.start()
     try:
         await dispatcher.start_polling(bot, allowed_updates=dispatcher.resolve_used_update_types())
     finally:
         scheduler.shutdown(wait=False)
+        await service.close_schedule_search()
         await client.close()
         await database.close()
         await bot.session.close()

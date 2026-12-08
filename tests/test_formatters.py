@@ -3,7 +3,7 @@ from datetime import date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 from bot.formatters import format_schedule
-from bot.models import DaySchedule, Lesson
+from bot.models import BOTH_SUBGROUPS, DaySchedule, Lesson
 
 
 class ScheduleHighlightTest(unittest.TestCase):
@@ -61,11 +61,56 @@ class ScheduleHighlightTest(unittest.TestCase):
 
     def test_empty_day_and_long_break(self) -> None:
         now = datetime(2026, 10, 2, 12)
-        self.assertIn("Пар нет", format_schedule(DaySchedule(self.day, ()), now=now))
+        self.assertIn("Пар нет — можно выдохнуть!", format_schedule(DaySchedule(self.day, ()), now=now))
         schedule = DaySchedule(self.day, (
             self.schedule.lessons[0], Lesson(time(15), time(16, 30), "Физика", None),
         ))
         self.assertIn("<b>2. 15:00–16:30  Физика</b>", format_schedule(schedule, now=now))
+
+    def test_parallel_subgroup_lessons_share_number_and_count(self) -> None:
+        schedule = DaySchedule(self.day, (
+            self.schedule.lessons[0],
+            Lesson(time(10), time(11, 30), "Физика", 1),
+            Lesson(time(10), time(11, 30), "Программирование", 2),
+            Lesson(time(11, 40), time(13, 10), "История", None),
+        ))
+        text = format_schedule(schedule, show_subgroups=True)
+        self.assertIn("<b>2. 10:00–11:30</b>  <b>1 п.г.</b> Физика", text)
+        self.assertIn("<b>2. 10:00–11:30</b>  <b>2 п.г.</b> Программирование", text)
+        self.assertIn("<b>3. 11:40–13:10</b>  История", text)
+        self.assertIn("Всего пар: <b>3</b>", text)
+        highlighted = format_schedule(schedule, now=datetime.combine(self.day, time(10)))
+        self.assertIn("<b>2. 10:00–11:30  Физика</b>", highlighted)
+        self.assertIn("<b>2. 10:00–11:30  Программирование</b>", highlighted)
+
+    def test_teacher_highlighting_matches_group_and_subgroup(self) -> None:
+        group = "ИС2-261-ОБ"
+        other = "ИС2-262-ОБ"
+        schedule = DaySchedule(self.day, (
+            Lesson(time(8), time(9, 30), "Первая", 1, groups=(group,)),
+            Lesson(time(8), time(9, 30), "Вторая", 2, groups=(group,)),
+            Lesson(time(10), time(11, 30), "Общая", None, groups=(other, group)),
+            Lesson(time(12), time(13, 30), "Другая группа", 1, groups=(other,)),
+        ))
+        for subgroup, subjects in (
+            (1, {"Первая", "Общая"}),
+            (2, {"Вторая", "Общая"}),
+            (BOTH_SUBGROUPS, {"Первая", "Вторая", "Общая"}),
+        ):
+            with self.subTest(subgroup=subgroup):
+                rendered = format_schedule(
+                    schedule, show_shared_groups=False,
+                    weekly=True, highlight_current=False, highlight_for=(group.lower(), subgroup),
+                )
+                for lesson in schedule.lessons:
+                    self.assertEqual(f"  {lesson.subject}</b>" in rendered, lesson.subject in subjects)
+
+        current_week = format_schedule(
+            schedule, weekly=True, now=datetime.combine(self.day, time(10)),
+            highlight_for=(group, 1),
+        )
+        self.assertTrue(current_week.startswith("<b>Расписание\n"))
+        self.assertEqual(current_week.count("<b>"), 1)
 
 
 if __name__ == "__main__":

@@ -26,6 +26,7 @@ from bot.keyboards import (
     broadcast_audience_keyboard,
     broadcast_confirmation_keyboard,
 )
+from bot.models import BOTH_SUBGROUPS
 from bot.user_export import build_users_workbook
 
 
@@ -83,6 +84,7 @@ def build_admin_router(
             f"🆕 Новых сегодня: <b>{stats['new_today']}</b>\n"
             f"1️⃣ Первая подгруппа: <b>{subgroup_counts.get(1, 0)}</b>\n"
             f"2️⃣ Вторая подгруппа: <b>{subgroup_counts.get(2, 0)}</b>\n"
+            f"Обе подгруппы: <b>{subgroup_counts.get(BOTH_SUBGROUPS, 0)}</b>\n"
             f"🔔 Уведомления о парах включены: <b>{stats['notifications']}</b>\n"
             f"✉️ Автоуведомлений сегодня: <b>{stats['deliveries_today']}</b>\n"
             f"🚨 Ошибок сегодня: <b>{stats['errors_today']}</b>\n"
@@ -90,7 +92,7 @@ def build_admin_router(
             f"({stats['broadcast_delivered']} доставлено)\n\n"
             f"🛑 Режим: <b>{'Пауза для пользователей' if mode == 'maintenance' else 'Обычный'}</b>\n\n"
             f"<b>Группы:</b>\n{group_lines}"
-            f"\n\n<b>Версия 0.3.32</b>"
+            f"\n\n<b>Версия 0.4.0</b>"
         )
 
     @router.message(Command("myid"))
