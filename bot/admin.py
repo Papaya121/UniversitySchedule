@@ -8,7 +8,6 @@ from aiogram import Bot, F, Router
 from aiogram.exceptions import (
     TelegramBadRequest,
     TelegramForbiddenError,
-    TelegramNetworkError,
     TelegramRetryAfter,
 )
 from aiogram.filters import Command
@@ -20,11 +19,13 @@ from bot.database import Database
 from bot.error_reporter import ErrorReporter
 from bot.error_reporter import is_message_not_modified
 from bot.keyboards import (
+    MAIN_KEYBOARD_VERSION,
     admin_keyboard,
     admin_confirm_keyboard,
     admin_controls_keyboard,
     broadcast_audience_keyboard,
     broadcast_confirmation_keyboard,
+    main_keyboard,
 )
 from bot.models import BOTH_SUBGROUPS
 from bot.user_export import build_users_workbook
@@ -92,7 +93,7 @@ def build_admin_router(
             f"({stats['broadcast_delivered']} доставлено)\n\n"
             f"🛑 Режим: <b>{'Пауза для пользователей' if mode == 'maintenance' else 'Обычный'}</b>\n\n"
             f"<b>Группы:</b>\n{group_lines}"
-            f"\n\n<b>Версия 0.4.0</b>"
+            f"\n\n<b>Версия 0.4.1</b>"
         )
 
     @router.message(Command("myid"))
@@ -392,26 +393,28 @@ def build_admin_router(
         failed = 0
         first_unexpected_error: Exception | None = None
         for user in users:
+            chat_id = user["chat_id"]
+            refresh_menu = False
+            copied = False
             try:
-                await bot.copy_message(user["chat_id"], source_chat_id, source_message_id)
-                delivered += 1
-            except TelegramRetryAfter as error:
-                await asyncio.sleep(error.retry_after)
+                refresh_menu = await db.claim_menu_refresh(chat_id, MAIN_KEYBOARD_VERSION)
+                copy_options = {"reply_markup": main_keyboard()} if refresh_menu else {}
                 try:
-                    await bot.copy_message(user["chat_id"], source_chat_id, source_message_id)
-                    delivered += 1
-                except Exception as retry_error:
-                    failed += 1
-                    first_unexpected_error = first_unexpected_error or retry_error
+                    await bot.copy_message(chat_id, source_chat_id, source_message_id, **copy_options)
+                except TelegramRetryAfter as error:
+                    await asyncio.sleep(error.retry_after)
+                    await bot.copy_message(chat_id, source_chat_id, source_message_id, **copy_options)
+                copied = True
+                delivered += 1
             except TelegramForbiddenError:
                 failed += 1
-                await db.deactivate_user(user["chat_id"])
-            except (TelegramBadRequest, TelegramNetworkError) as error:
-                failed += 1
-                first_unexpected_error = first_unexpected_error or error
+                await db.deactivate_user(chat_id)
             except Exception as error:
                 failed += 1
                 first_unexpected_error = first_unexpected_error or error
+            finally:
+                if refresh_menu and not copied:
+                    await db.release_menu_refresh(chat_id, MAIN_KEYBOARD_VERSION)
 
         await db.record_broadcast(
             callback.from_user.id, len(users), delivered, failed, target_group
