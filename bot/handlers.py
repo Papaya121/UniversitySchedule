@@ -131,7 +131,8 @@ class MenuRefreshMiddleware(BaseMiddleware):
                 event.chat.id, MAIN_KEYBOARD_VERSION
             ):
                 try:
-                    command = (event.text or "").split(maxsplit=1)[0].split("@", 1)[0]
+                    parts = (event.text or "").split(maxsplit=1)
+                    command = parts[0].split("@", 1)[0] if parts else ""
                     if command not in {"/start", "/help"}:
                         await event.answer(
                             "✨ Главное меню обновлено",

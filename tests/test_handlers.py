@@ -9,14 +9,15 @@ from zoneinfo import ZoneInfo
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.storage.base import StorageKey
 from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.types import Message
 
 from bot.database import Database
 from bot.handlers import (
-    GroupSearch, ProfileSetup, TeacherSearch, available_week_starts, build_router, calendar_week_start,
+    GroupSearch, MenuRefreshMiddleware, ProfileSetup, TeacherSearch, available_week_starts, build_router, calendar_week_start,
     normalize_group, week_label,
 )
 from bot.group_directory import GroupIndex
-from bot.keyboards import donation_keyboard, main_keyboard, settings_keyboard, week_keyboard
+from bot.keyboards import MAIN_KEYBOARD_VERSION, donation_keyboard, main_keyboard, settings_keyboard, week_keyboard
 from bot.models import DaySchedule, Lesson
 from bot.rich_messages import EditRichMessage, SendRichMessage
 from bot.service import ScheduleService
@@ -27,6 +28,40 @@ class NormalizeGroupTest(unittest.TestCase):
     def test_uppercases_and_removes_spaces(self) -> None:
         self.assertEqual(normalize_group("  ис2-261-об "), "ИС2-261-ОБ")
         self.assertEqual(normalize_group("ис2 - 261 - об"), "ИС2-261-ОБ")
+
+
+class MenuRefreshMiddlewareTest(unittest.IsolatedAsyncioTestCase):
+    async def test_handles_nontext_whitespace_and_commands(self) -> None:
+        for text, sends_menu in (
+            (None, True), (" \t", True), ("Расписание", True),
+            ("/start@ScheduleTestBot arg", False), ("/help", False),
+        ):
+            with self.subTest(text=text):
+                event = Mock(spec=Message, text=text, chat=SimpleNamespace(id=42))
+                event.answer = AsyncMock()
+                db = SimpleNamespace(
+                    get_user=AsyncMock(return_value=object()),
+                    claim_menu_refresh=AsyncMock(return_value=True),
+                    release_menu_refresh=AsyncMock(),
+                )
+                reporter = SimpleNamespace(report=AsyncMock())
+                handler = AsyncMock(return_value="handled")
+                data = {}
+
+                result = await MenuRefreshMiddleware(db, reporter)(handler, event, data)
+
+                self.assertEqual(result, "handled")
+                handler.assert_awaited_once_with(event, data)
+                db.claim_menu_refresh.assert_awaited_once_with(42, MAIN_KEYBOARD_VERSION)
+                db.release_menu_refresh.assert_not_awaited()
+                reporter.report.assert_not_awaited()
+                if sends_menu:
+                    event.answer.assert_awaited_once()
+                    self.assertEqual(
+                        event.answer.await_args.kwargs["reply_markup"], main_keyboard()
+                    )
+                else:
+                    event.answer.assert_not_awaited()
 
 
 class DonationKeyboardTest(unittest.TestCase):
